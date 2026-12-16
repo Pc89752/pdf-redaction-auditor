@@ -29,6 +29,7 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS scanned_pdfs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT UNIQUE NOT NULL,
+                source_page_url TEXT DEFAULT '',
                 file_hash TEXT,
                 filename TEXT,
                 status TEXT NOT NULL,          -- clean, flagged, error, timeout, duplicate
@@ -36,7 +37,7 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
                 findings_json TEXT,            -- JSON list of {page, text, bbox, screenshot}
                 saved_pdf_path TEXT,
                 scanned_at TEXT NOT NULL,
-                review_status TEXT DEFAULT 'pending', -- pending, confirmed, false_positive
+                review_status TEXT DEFAULT 'pending', -- pending, high_risk, confirmed, false_positive
                 review_note TEXT DEFAULT ''
             );
 
@@ -45,6 +46,9 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             CREATE INDEX IF NOT EXISTS idx_review_status ON scanned_pdfs(review_status);
             """
         )
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(scanned_pdfs)").fetchall()}
+        if "source_page_url" not in cols:
+            conn.execute("ALTER TABLE scanned_pdfs ADD COLUMN source_page_url TEXT DEFAULT ''")
 
 
 def load_visited_urls(db_path: Path = DEFAULT_DB_PATH) -> set:
@@ -78,6 +82,7 @@ def save_pdf_result(
     error_msg: Optional[str] = None,
     findings: Optional[List[Dict[str, Any]]] = None,
     saved_pdf_path: Optional[str] = None,
+    source_page_url: str = "",
     db_path: Path = DEFAULT_DB_PATH,
 ) -> None:
     now = datetime.now().isoformat(timespec="seconds")
@@ -86,10 +91,10 @@ def save_pdf_result(
         conn.execute(
             """
             INSERT OR REPLACE INTO scanned_pdfs
-                (url, file_hash, filename, status, error_msg, findings_json, saved_pdf_path, scanned_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (url, source_page_url, file_hash, filename, status, error_msg, findings_json, saved_pdf_path, scanned_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (url, file_hash, filename, status, error_msg, findings_json, saved_pdf_path, now),
+            (url, source_page_url, file_hash, filename, status, error_msg, findings_json, saved_pdf_path, now),
         )
 
 
@@ -116,7 +121,7 @@ def get_stats(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, int]:
             stats[st] = conn.execute(
                 "SELECT COUNT(*) FROM scanned_pdfs WHERE status = ?", (st,)
             ).fetchone()[0]
-        for rv in ("pending", "confirmed", "false_positive"):
+        for rv in ("pending", "high_risk", "confirmed", "false_positive"):
             stats[f"review_{rv}"] = conn.execute(
                 "SELECT COUNT(*) FROM scanned_pdfs WHERE status = 'flagged' AND review_status = ?",
                 (rv,),

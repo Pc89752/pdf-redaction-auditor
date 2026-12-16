@@ -55,6 +55,7 @@ def build_html_report(all_rows: list, stats: dict) -> str:
         badge_cls = "badge-high" if is_high else "badge-warn"
         badge_txt = "高風險外洩" if is_high else "一般確認外洩"
         fname = html.escape(r["filename"] or "unknown.pdf")
+        src_page = html.escape(r.get("source_page_url") or "（直接起始網址）")
         url = html.escape(r["url"] or "")
         note = html.escape(r["review_note"] or "（無）")
         findings = json.loads(r["findings_json"]) if r["findings_json"] else []
@@ -92,7 +93,8 @@ def build_html_report(all_rows: list, stats: dict) -> str:
                 <h2>#{idx} {fname}</h2>
               </div>
               <div class="meta">
-                <div><strong>來源網址：</strong><a href="{url}" target="_blank" rel="noopener">{url}</a></div>
+                <div><strong>所屬網頁：</strong>{f'<a href="{src_page}" target="_blank" rel="noopener">{src_page}</a>' if src_page.startswith('http') else src_page}</div>
+                <div><strong>PDF 網址：</strong><a href="{url}" target="_blank" rel="noopener">{url}</a></div>
                 <div><strong>複核備註：</strong>{note}</div>
               </div>
               {''.join(pages_html)}
@@ -189,7 +191,8 @@ with st.sidebar:
                         "檔名": r["filename"],
                         "問題頁碼": pages_str,
                         "解析出之底層文字(節錄)": sample_text,
-                        "來源網址": r["url"],
+                        "所屬網頁": r.get("source_page_url") or "",
+                        "PDF 網址": r["url"],
                         "檔案MD5": r["file_hash"],
                         "掃描時間": r["scanned_at"],
                     }
@@ -201,7 +204,8 @@ with st.sidebar:
                         "狀態": r["status"],
                         "檔名": r["filename"],
                         "錯誤訊息": r["error_msg"],
-                        "來源網址": r["url"],
+                        "所屬網頁": r.get("source_page_url") or "",
+                        "PDF 網址": r["url"],
                         "掃描時間": r["scanned_at"],
                     }
                 )
@@ -267,7 +271,8 @@ rec = records[idx - 1]
 findings = json.loads(rec["findings_json"]) if rec["findings_json"] else []
 
 st.subheader(f"[{rec['id']}] {rec['filename']}")
-st.caption(f"來源網址：{rec['url']}  |  目前狀態：`{rec['review_status']}`  |  掃描時間：{rec['scanned_at']}")
+src_page_disp = rec.get("source_page_url") or "（無）"
+st.caption(f"所屬網頁：{src_page_disp}  |  PDF 網址：{rec['url']}  |  目前狀態：`{rec['review_status']}`  |  掃描時間：{rec['scanned_at']}")
 
 # Review action bar
 note = st.text_input("複核備註（選填）", value=rec.get("review_note") or "", key=f"note_{rec['id']}")

@@ -250,7 +250,7 @@ class IntranetScanner:
         self.visited = db.load_visited_urls()
         self.scanned_hashes = db.load_scanned_hashes()
         self.lock = threading.Lock()
-        self.url_queue: "queue.Queue[str]" = queue.Queue()
+        self.url_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
 
         self.pages_crawled = 0
         self.pdfs_processed = 0
@@ -279,24 +279,25 @@ class IntranetScanner:
             return False
         return True
 
-    def enqueue(self, url: str) -> None:
+    def enqueue(self, url: str, source_page_url: str = "") -> None:
         if not self.is_allowed(url):
             return
         with self.lock:
             if url in self.visited:
                 return
             self.visited.add(url)
-        self.url_queue.put(url)
+        self.url_queue.put((url, source_page_url))
 
     def handle_pdf(
-        self, url: str, resp: requests.Response, pool: ProcessPoolExecutor
+        self, url: str, source_page_url: str, resp: requests.Response, pool: ProcessPoolExecutor
     ) -> None:
         filename = extract_filename_from_response(url, resp.headers)
 
         content_length = resp.headers.get("Content-Length")
         if content_length and content_length.isdigit() and int(content_length) > self.max_pdf_bytes:
             db.save_pdf_result(
-                url, None, filename, "error", f"File too large: {int(content_length) // (1024*1024)} MB"
+                url, None, filename, "error", f"File too large: {int(content_length) // (1024*1024)} MB",
+                source_page_url=source_page_url,
             )
             with self.lock:
                 self.pdfs_errors += 1
@@ -309,7 +310,8 @@ class IntranetScanner:
                 total += len(chunk)
                 if total > self.max_pdf_bytes:
                     db.save_pdf_result(
-                        url, None, filename, "error", f"Exceeded max size ({self.max_pdf_bytes // (1024*1024)} MB)"
+                        url, None, filename, "error", f"Exceeded max size ({self.max_pdf_bytes // (1024*1024)} MB)",
+                        source_page_url=source_page_url,
                     )
                     with self.lock:
                         self.pdfs_errors += 1
@@ -323,7 +325,7 @@ class IntranetScanner:
         file_hash = hashlib.md5(pdf_bytes).hexdigest()
         with self.lock:
             if file_hash in self.scanned_hashes:
-                db.save_pdf_result(url, file_hash, filename, "duplicate")
+                db.save_pdf_result(url, file_hash, filename, "duplicate", source_page_url=source_page_url)
                 return
             self.scanned_hashes.add(file_hash)
 
@@ -333,14 +335,15 @@ class IntranetScanner:
         except FuturesTimeoutError:
             future.cancel()
             db.save_pdf_result(
-                url, file_hash, filename, "timeout", f"Exceeded {self.pdf_timeout}s timeout"
+                url, file_hash, filename, "timeout", f"Exceeded {self.pdf_timeout}s timeout",
+                source_page_url=source_page_url,
             )
             with self.lock:
                 self.pdfs_errors += 1
                 self.pdfs_processed += 1
             return
         except Exception as exc:
-            db.save_pdf_result(url, file_hash, filename, "error", str(exc))
+            db.save_pdf_result(url, file_hash, filename, "error", str(exc), source_page_url=source_page_url)
             with self.lock:
                 self.pdfs_errors += 1
                 self.pdfs_processed += 1
@@ -355,6 +358,7 @@ class IntranetScanner:
             error_msg=result.get("error_msg"),
             findings=result.get("findings"),
             saved_pdf_path=result.get("saved_pdf_path"),
+            source_page_url=source_page_url,
         )
         with self.lock:
             self.pdfs_processed += 1
@@ -365,7 +369,7 @@ class IntranetScanner:
             if self.max_pdfs > 0 and self.pdfs_processed >= self.max_pdfs:
                 self.stop_event.set()
 
-    def process_url(self, url: str, pool: ProcessPoolExecutor) -> None:
+    def process_url(self, url: str, source_page_url: str, pool: ProcessPoolExecutor) -> None:
         if self.stop_event.is_set():
             return
         try:
@@ -380,7 +384,7 @@ class IntranetScanner:
                 is_pdf_url = urlparse(resp.url).path.lower().endswith(".pdf")
 
                 if "application/pdf" in ctype or is_pdf_url:
-                    self.handle_pdf(url, resp, pool)
+                    self.handle_pdf(url, source_page_url, resp, pool)
                     db.mark_url_visited(url, "pdf")
                 elif "text/html" in ctype:
                     html = resp.text
@@ -388,7 +392,7 @@ class IntranetScanner:
                     for tag in soup.find_all("a", href=True):
                         next_url = normalize_url(resp.url, tag["href"])
                         if next_url:
-                            self.enqueue(next_url)
+                            self.enqueue(next_url, source_page_url=resp.url)
                     with self.lock:
                         self.pages_crawled += 1
                     db.mark_url_visited(url, "html")
@@ -400,11 +404,11 @@ class IntranetScanner:
     def worker_loop(self, pool: ProcessPoolExecutor) -> None:
         while not self.stop_event.is_set():
             try:
-                url = self.url_queue.get(timeout=2.0)
+                url, source_page_url = self.url_queue.get(timeout=2.0)
             except queue.Empty:
                 return
             try:
-                self.process_url(url, pool)
+                self.process_url(url, source_page_url, pool)
             finally:
                 self.url_queue.task_done()
 
