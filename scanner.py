@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from email.header import decode_header
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urldefrag, urljoin, urlparse
@@ -42,23 +43,66 @@ def sanitize_filename(name: str, max_len: int = 80) -> str:
     return name or "document.pdf"
 
 
+def _decode_bytes_fallback(raw_bytes: bytes) -> str:
+    for enc in ("utf-8", "cp950", "big5", "gb18030"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _unquote_smart(text: str) -> str:
+    if "%" not in text:
+        return text
+    for enc in ("utf-8", "cp950", "big5"):
+        try:
+            decoded = unquote(text, encoding=enc, errors="strict")
+            if decoded != text:
+                return decoded
+        except UnicodeDecodeError:
+            continue
+    return unquote(text, errors="replace")
+
+
 def extract_filename_from_response(url: str, headers: Dict[str, str]) -> str:
     cd = headers.get("Content-Disposition", "") or headers.get("content-disposition", "")
     if cd:
-        # RFC 5987: filename*=UTF-8''...
-        m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)", cd)
+        # 1. RFC 5987: filename*=charset''...
+        m_star = re.search(r"filename\*\s*=\s*([^'\s]+)'[^']*'([^;\r\n]+)", cd, re.IGNORECASE)
         if m_star:
-            return unquote(m_star.group(1).strip().strip('"'))
-        m = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', cd)
-        if m:
-            raw = (m.group(1) or m.group(2)).strip()
+            charset = m_star.group(1).strip().lower() or "utf-8"
+            raw_val = m_star.group(2).strip().strip('"')
             try:
-                # Some servers send UTF-8 bytes mis-decoded as latin-1
-                return raw.encode("latin-1").decode("utf-8")
+                return unquote(raw_val, encoding=charset, errors="strict")
             except Exception:
-                return unquote(raw)
+                return _unquote_smart(raw_val)
+
+        # 2. Standard filename="..." or filename=...
+        m = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', cd, re.IGNORECASE)
+        if m:
+            raw = (m.group(1) or m.group(2)).strip().strip('"')
+            # MIME encoded-word: =?utf-8?B?...?= or =?big5?B?...?=
+            if "=?" in raw and "?=" in raw:
+                try:
+                    parts = decode_header(raw)
+                    decoded = "".join(
+                        p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else p
+                        for p, enc in parts
+                    )
+                    if decoded:
+                        return decoded
+                except Exception:
+                    pass
+            # Some servers send raw UTF-8 or Big5/CP950 bytes mis-decoded as latin-1
+            try:
+                raw_bytes = raw.encode("latin-1")
+                return _unquote_smart(_decode_bytes_fallback(raw_bytes))
+            except UnicodeEncodeError:
+                return _unquote_smart(raw)
+
     path_part = urlparse(url).path
-    name = unquote(Path(path_part).name)
+    name = _unquote_smart(Path(path_part).name)
     return name if name else "unknown.pdf"
 
 
@@ -76,10 +120,26 @@ def normalize_url(base_url: str, href: str) -> Optional[str]:
     return clean
 
 
+def _is_invisible_ocr_rect(texttraces: List[Dict[str, Any]], rect: fitz.Rect) -> bool:
+    """Return True if all text traces intersecting rect are invisible OCR text (render mode 3)."""
+    saw_invisible = False
+    for tr in texttraces:
+        tb = tr.get("bbox")
+        if not tb:
+            continue
+        if rect.intersects(fitz.Rect(tb)):
+            if tr.get("type") == 3:
+                saw_invisible = True
+            else:
+                return False
+    return saw_invisible
+
+
 def inspect_pdf_worker(pdf_bytes: bytes, file_hash: str, filename: str) -> Dict[str, Any]:
     """
     Runs in a separate CPU worker process.
-    Uses x-ray to detect bad redactions. If flagged, saves PDF & annotated page screenshots.
+    Uses x-ray to detect bad redactions, automatically filtering out invisible OCR text layers.
+    If flagged, saves PDF & annotated page screenshots.
     """
     try:
         bad_redactions = xray.inspect(pdf_bytes)
@@ -88,16 +148,6 @@ def inspect_pdf_worker(pdf_bytes: bytes, file_hash: str, filename: str) -> Dict[
 
     if not bad_redactions:
         return {"status": "clean"}
-
-    FLAGGED_PDF_DIR.mkdir(parents=True, exist_ok=True)
-    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-
-    safe_name = sanitize_filename(filename)
-    if not safe_name.lower().endswith(".pdf"):
-        safe_name += ".pdf"
-    saved_pdf_path = FLAGGED_PDF_DIR / f"{file_hash[:10]}_{safe_name}"
-    if not saved_pdf_path.exists():
-        saved_pdf_path.write_bytes(pdf_bytes)
 
     findings: List[Dict[str, Any]] = []
     try:
@@ -108,16 +158,27 @@ def inspect_pdf_worker(pdf_bytes: bytes, file_hash: str, filename: str) -> Dict[
             if page_idx < 0 or page_idx >= len(doc):
                 continue
             page = doc[page_idx]
+            texttraces = page.get_texttrace()
             page_texts: List[str] = []
+            valid_rects: List[fitz.Rect] = []
 
             for item in items:
                 bbox = item.get("bbox")
                 text = (item.get("text") or "").strip()
-                if text:
-                    page_texts.append(text)
                 if bbox and len(bbox) == 4:
                     rect = fitz.Rect(bbox)
-                    page.draw_rect(rect, color=(1, 0, 0), width=2.0)
+                    if _is_invisible_ocr_rect(texttraces, rect):
+                        continue
+                    valid_rects.append(rect)
+                if text:
+                    page_texts.append(text)
+
+            if not valid_rects and not page_texts:
+                continue
+
+            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            for rect in valid_rects:
+                page.draw_rect(rect, color=(1, 0, 0), width=2.0)
 
             screenshot_path = SCREENSHOT_DIR / f"{file_hash[:10]}_p{page_num}.png"
             if not screenshot_path.exists():
@@ -128,7 +189,7 @@ def inspect_pdf_worker(pdf_bytes: bytes, file_hash: str, filename: str) -> Dict[
                 {
                     "page": int(page_num),
                     "text": "\n".join(page_texts),
-                    "count": len(items),
+                    "count": len(valid_rects) or len(page_texts),
                     "screenshot": str(screenshot_path),
                 }
             )
@@ -145,6 +206,17 @@ def inspect_pdf_worker(pdf_bytes: bytes, file_hash: str, filename: str) -> Dict[
                     "render_error": str(exc),
                 }
             )
+
+    if not findings:
+        return {"status": "clean"}
+
+    FLAGGED_PDF_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = sanitize_filename(filename)
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+    saved_pdf_path = FLAGGED_PDF_DIR / f"{file_hash[:10]}_{safe_name}"
+    if not saved_pdf_path.exists():
+        saved_pdf_path.write_bytes(pdf_bytes)
 
     return {
         "status": "flagged",
