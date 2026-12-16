@@ -15,21 +15,30 @@ db.init_db()
 stats = db.get_stats()
 
 # --- Top KPI Metrics ---
-c1, c2, c3, c4, c5 = st.columns(5)
+c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("已掃描 PDF", stats.get("clean", 0) + stats.get("flagged", 0))
 c2.metric("疑似遮蔽不良", stats.get("flagged", 0))
 c3.metric("待人工複核", stats.get("review_pending", 0))
-c4.metric("已確認外洩", stats.get("review_confirmed", 0))
-c5.metric("錯誤 / 逾時", stats.get("error", 0) + stats.get("timeout", 0))
+c4.metric("高風險外洩", stats.get("review_high_risk", 0))
+c5.metric("一般確認外洩", stats.get("review_confirmed", 0))
+c6.metric("錯誤 / 逾時", stats.get("error", 0) + stats.get("timeout", 0))
 
 st.divider()
+
+STATUS_LABELS = {
+    "pending": "待複核",
+    "high_risk": "高風險外洩",
+    "confirmed": "一般確認外洩",
+    "false_positive": "誤報",
+}
 
 # --- Sidebar Controls & Excel Export ---
 with st.sidebar:
     st.header("篩選與匯出")
     filter_map = {
         "待複核 (pending)": "pending",
-        "已確認外洩 (confirmed)": "confirmed",
+        "高風險外洩 (high_risk)": "high_risk",
+        "一般確認外洩 (confirmed)": "confirmed",
         "誤報 (false_positive)": "false_positive",
         "全部疑似檔案": "all",
     }
@@ -55,7 +64,7 @@ with st.sidebar:
                 flagged_rows.append(
                     {
                         "ID": r["id"],
-                        "複核結果": r["review_status"],
+                        "複核結果": STATUS_LABELS.get(r["review_status"], r["review_status"]),
                         "複核備註": r["review_note"],
                         "檔名": r["filename"],
                         "問題頁碼": pages_str,
@@ -82,16 +91,20 @@ with st.sidebar:
                 {"項目": "已爬網頁數", "數量": stats.get("visited_urls", 0)},
                 {"項目": "正常 PDF 數", "數量": stats.get("clean", 0)},
                 {"項目": "疑似遮蔽不良總數", "數量": stats.get("flagged", 0)},
-                {"項目": "人工確認外洩", "數量": stats.get("review_confirmed", 0)},
+                {"項目": "高風險外洩（機密/個資）", "數量": stats.get("review_high_risk", 0)},
+                {"項目": "一般確認外洩", "數量": stats.get("review_confirmed", 0)},
                 {"項目": "人工判定誤報", "數量": stats.get("review_false_positive", 0)},
                 {"項目": "尚未複核", "數量": stats.get("review_pending", 0)},
                 {"項目": "掃描錯誤/逾時", "數量": stats.get("error", 0) + stats.get("timeout", 0)},
             ]
         )
 
+        high_risk_rows = [r for r in flagged_rows if r["複核結果"] == "高風險外洩"]
+
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             summary_df.to_excel(writer, sheet_name="總覽", index=False)
+            pd.DataFrame(high_risk_rows).to_excel(writer, sheet_name="高風險外洩清單", index=False)
             pd.DataFrame(flagged_rows).to_excel(writer, sheet_name="疑似遮蔽不良清單", index=False)
             pd.DataFrame(error_rows).to_excel(writer, sheet_name="錯誤與逾時清單", index=False)
         buf.seek(0)
@@ -124,18 +137,22 @@ st.caption(f"來源網址：{rec['url']}  |  目前狀態：`{rec['review_status
 
 # Review action bar
 note = st.text_input("複核備註（選填）", value=rec.get("review_note") or "", key=f"note_{rec['id']}")
-b1, b2, b3 = st.columns([1, 1, 3])
+b1, b2, b3, b4 = st.columns([1.2, 1.2, 1.2, 1.4])
 with b1:
-    if st.button("✅ 確認遮蔽不良（外洩）", type="primary", use_container_width=True):
-        db.update_review(rec["id"], "confirmed", note)
+    if st.button("🚨 高風險外洩（機密/個資）", type="primary", use_container_width=True):
+        db.update_review(rec["id"], "high_risk", note)
         st.rerun()
 with b2:
+    if st.button("⚠️ 一般確認外洩", use_container_width=True):
+        db.update_review(rec["id"], "confirmed", note)
+        st.rerun()
+with b3:
     if st.button("❌ 誤報（正常文件）", use_container_width=True):
         db.update_review(rec["id"], "false_positive", note)
         st.rerun()
 
 if rec.get("saved_pdf_path") and Path(rec["saved_pdf_path"]).exists():
-    with b3:
+    with b4:
         st.download_button(
             label="下載原始 PDF 檢查",
             data=Path(rec["saved_pdf_path"]).read_bytes(),
